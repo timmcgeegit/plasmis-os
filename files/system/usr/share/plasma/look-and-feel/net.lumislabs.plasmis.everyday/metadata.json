@@ -1,0 +1,17 @@
+{
+  "KPackageStructure": "Plasma/LookAndFeel",
+  "KPlugin": {
+    "Authors": [
+      {
+        "Email": "tim@lumislabs.net",
+        "Name": "Lumis Labs"
+      }
+    ],
+    "Description": "Plasmis Everyday Mode — 28px compact top bar + floating auto-hide dock for Mac/Windows converts",
+    "Id": "net.lumislabs.plasmis.everyday",
+    "License": "MIT",
+    "Name": "Plasmis Everyday",
+    "Version": "0.1.0",
+    "Website": "https://lumislabs.net"
+  }
+}

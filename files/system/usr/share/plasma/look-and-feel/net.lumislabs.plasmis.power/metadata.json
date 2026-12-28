@@ -1,0 +1,17 @@
+{
+  "KPackageStructure": "Plasma/LookAndFeel",
+  "KPlugin": {
+    "Authors": [
+      {
+        "Email": "tim@lumislabs.net",
+        "Name": "Lumis Labs"
+      }
+    ],
+    "Description": "Plasmis Power Mode — 28px compact top bar only, full screen space for keyboard-driven workflows",
+    "Id": "net.lumislabs.plasmis.power",
+    "License": "MIT",
+    "Name": "Plasmis Power",
+    "Version": "0.1.0",
+    "Website": "https://lumislabs.net"
+  }
+}

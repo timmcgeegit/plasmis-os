@@ -1,0 +1,33 @@
+# Omarchy 4 semantic palette format (Nord Light)
+mode = "light"
+name = "Plasmis Nord Light"
+
+accent = "#5e81ac"
+selection = "#d8dee9"
+muted = "#7b88a1"
+
+background = "#eceff4"
+dark_background = "#e5e9f0"
+darker_background = "#d8dee9"
+lighter_background = "#f8f9fc"
+
+foreground = "#2e3440"
+dark_foreground = "#3b4252"
+light_foreground = "#4c566a"
+bright_foreground = "#1f242d"
+
+red = "#bf616a"
+orange = "#d08770"
+yellow = "#b48ead"
+green = "#4f7a5a"
+cyan = "#4c8a9e"
+blue = "#5e81ac"
+magenta = "#9c6b98"
+brown = "#8a6d59"
+
+bright_red = "#d1737c"
+bright_yellow = "#c79ec1"
+bright_green = "#63916f"
+bright_cyan = "#5fa1b5"
+bright_blue = "#7497c2"
+bright_magenta = "#b07fac"

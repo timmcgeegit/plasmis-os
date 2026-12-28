@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Plasmis OS CLI — Lean, AI-friendly KDE Plasma 6.8 operator tool.
+
+Subcommands:
+  theme       List, compile, or apply Omarchy-4-compatible colors.toml themes.
+  mode        Explicitly switch between everyday and power Look-and-Feel layouts.
+  cheatsheet  Show active shortcuts (live kglobalaccel D-Bus or static reference).
+  doctor      Generate a sanitized, AI-ready system & config-diff diagnostic report.
+  snapshot    Save tracked KDE config files to the per-user Git history repo.
+  undo        Revert the last tracked KDE config snapshot.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+BRAND_NAME = "Plasmis"
+BRAND_ID = "plasmis"
+LOOK_AND_FEEL_PREFIX = "net.lumislabs.plasmis"
+DOCTOR_SCHEMA_VERSION = "plasmis.doctor.v1"
+
+SYSTEM_SHARE_DIR = Path(os.environ.get("PLASMIS_SHARE_DIR", "/usr/share/plasmis"))
+SYSTEM_XDG_DIR = SYSTEM_SHARE_DIR / "xdg"
+SYSTEM_THEMES_DIR = SYSTEM_SHARE_DIR / "themes"
+
+TRACKED_CONFIG_PATTERNS = (
+    "kdeglobals",
+    "kwinrc",
+    "krunnerrc",
+    "kglobalshortcutsrc",
+    "kcminputrc",
+    "kscreenlockerrc",
+    "plasmarc",
+    "plasmashellrc",
+    "plasma-org.kde.plasma.desktop-appletsrc",
+    "konsolerc",
+)
+
+REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"tskey-[A-Za-z0-9\-_]+"), "[REDACTED:TSKEY]"),
+    (re.compile(r"(?i)(authorization:\s*bearer\s+)\S+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(api[_-]?key|token|secret|password|passwd)(\s*[=:]\s*)\S+"), r"\1\2[REDACTED]"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9_]{20,}"), "[REDACTED:GH_TOKEN]"),
+    (re.compile(r"sk-[A-Za-z0-9\-_]{20,}"), "[REDACTED:API_KEY]"),
+]
+
+STATIC_CHEATSHEET: list[tuple[str, list[tuple[str, str]]]] = [
+    (
+        "Launcher & Navigation",
+        [
+            ("Alt + Space", "Open KRunner (apps, files, windows, math, settings)"),
+            ("Meta", "Open Application Menu"),
+            ("Alt + Tab", "Switch windows"),
+            ("Meta + W", "Desktop Overview (all workspaces & windows)"),
+            ("Ctrl + Meta + Left/Right", "Switch virtual desktop"),
+        ],
+    ),
+    (
+        "Windows & Plasma 6.8 Native Tiling",
+        [
+            ("Meta + T", "Open Plasma Custom Tiling Layout Editor"),
+            ("Shift + Drag Window", "Snap window into custom tile zone"),
+            ("Meta + Left / Right / Up / Down", "Quick-tile / maximize / restore window"),
+            ("Alt + F4", "Close active window"),
+        ],
+    ),
+    (
+        "Plasmis Operator Commands (Terminal / KRunner)",
+        [
+            ("plasmis theme list | set <name>", "Switch semantic theme (KDE + Konsole)"),
+            ("plasmis mode everyday | power", "Switch desktop layout (guarded, auto-snapshots)"),
+            ("plasmis doctor [--json] [--copy]", "Run sanitized AI diagnostics"),
+            ("plasmis undo", "Revert last tracked KDE config snapshot"),
+            ("ujust update", "Update OS image, Flatpaks, Brew & Distrobox"),
+        ],
+    ),
+]
+
+
+def home_dir() -> Path:
+    return Path(os.environ.get("HOME", str(Path.home())))
+
+
+def xdg_config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", str(home_dir() / ".config")))
+
+
+def xdg_data_home() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME", str(home_dir() / ".local/share")))
+
+
+def config_history_dir() -> Path:
+    return xdg_data_home() / BRAND_ID / "config-history"
+
+
+def hex_to_rgb_csv(hex_color: str) -> str:
+    cleaned = hex_color.strip().lstrip("#")
+    if len(cleaned) != 6:
+        raise ValueError(f"Expected 6-digit hex color, got: {hex_color!r}")
+    r = int(cleaned[0:2], 16)
+    g = int(cleaned[2:4], 16)
+    b = int(cleaned[4:6], 16)
+    return f"{r},{g},{b}"
+
+
+def theme_scheme_id(slug: str) -> str:
+    parts = [p.capitalize() for p in re.split(r"[^A-Za-z0-9]+", slug) if p]
+    return f"{BRAND_NAME}{''.join(parts)}"
+
+
+def load_palette(toml_path: Path) -> dict[str, str]:
+    data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    required = ["accent", "background", "foreground", "red", "green", "yellow", "blue", "magenta", "cyan"]
+    missing = [k for k in required if k not in data]
+    if missing:
+        raise ValueError(f"{toml_path} missing required colors.toml keys: {', '.join(missing)}")
+    return {k: str(v) for k, v in data.items()}
+
+
+def render_kde_colors(slug: str, palette: dict[str, str]) -> str:
+    scheme_id = theme_scheme_id(slug)
+    display_name = palette.get("name", scheme_id)
+    bg = hex_to_rgb_csv(palette["background"])
+    bg_alt = hex_to_rgb_csv(palette.get("lighter_background", palette["background"]))
+    bg_dark = hex_to_rgb_csv(palette.get("dark_background", palette["background"]))
+    fg = hex_to_rgb_csv(palette["foreground"])
+    fg_inactive = hex_to_rgb_csv(palette.get("muted", palette["foreground"]))
+    accent = hex_to_rgb_csv(palette["accent"])
+    selection = hex_to_rgb_csv(palette.get("selection", palette["accent"]))
+    bright_fg = hex_to_rgb_csv(palette.get("bright_foreground", palette["foreground"]))
+    red = hex_to_rgb_csv(palette["red"])
+    green = hex_to_rgb_csv(palette["green"])
+    yellow = hex_to_rgb_csv(palette["yellow"])
+    cyan = hex_to_rgb_csv(palette["cyan"])
+
+    sections = ["Button", "Complementary", "Header", "Selection", "Tooltip", "View", "Window"]
+    lines = [
+        f"# Auto-generated by {BRAND_NAME} from colors.toml ({slug})",
+        "[ColorEffects:Disabled]",
+        "Color=56,56,56",
+        "ColorAmount=0",
+        "ColorEffect=0",
+        "ContrastAmount=0.65",
+        "ContrastEffect=1",
+        "IntensityAmount=0.1",
+        "IntensityEffect=2",
+        "",
+        "[ColorEffects:Inactive]",
+        "ChangeSelectionColor=true",
+        "Color=112,111,110",
+        "ColorAmount=0.025",
+        "ColorEffect=2",
+        "ContrastAmount=0.1",
+        "ContrastEffect=2",
+        "Enable=false",
+        "IntensityAmount=0",
+        "IntensityEffect=0",
+        "",
+    ]
+
+    for sec in sections:
+        sec_bg = selection if sec == "Selection" else (bg_dark if sec in ("Header", "Tooltip") else bg)
+        sec_fg = bright_fg if sec == "Selection" else fg
+        lines.extend(
+            [
+                f"[Colors:{sec}]",
+                f"BackgroundAlternate={bg_alt}",
+                f"BackgroundNormal={sec_bg}",
+                f"DecorationFocus={accent}",
+                f"DecorationHover={accent}",
+                f"ForegroundActive={accent}",
+                f"ForegroundInactive={fg_inactive}",
+                f"ForegroundLink={cyan}",
+                f"ForegroundNegative={red}",
+                f"ForegroundNeutral={yellow}",
+                f"ForegroundNormal={sec_fg}",
+                f"ForegroundPositive={green}",
+                f"ForegroundVisited={fg_inactive}",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "[General]",
+            f"ColorScheme={scheme_id}",
+            f"Name={display_name}",
+            "shadeSortColumn=true",
+            "",
+            "[KDE]",
+            "contrast=4",
+            "",
+            "[WM]",
+            f"activeBackground={bg_dark}",
+            f"activeBlend={accent}",
+            f"activeForeground={fg}",
+            f"inactiveBackground={bg_dark}",
+            f"inactiveBlend={fg_inactive}",
+            f"inactiveForeground={fg_inactive}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def render_konsole_colorscheme(slug: str, palette: dict[str, str]) -> str:
+    display_name = palette.get("name", theme_scheme_id(slug))
+    bg = hex_to_rgb_csv(palette["background"])
+    bg_int = hex_to_rgb_csv(palette.get("lighter_background", palette["background"]))
+    fg = hex_to_rgb_csv(palette["foreground"])
+    fg_int = hex_to_rgb_csv(palette.get("bright_foreground", palette["foreground"]))
+    muted = hex_to_rgb_csv(palette.get("muted", palette["foreground"]))
+
+    ansi = [
+        ("Color0", palette.get("dark_background", palette["background"]), palette.get("muted", palette["foreground"])),
+        ("Color1", palette["red"], palette.get("bright_red", palette["red"])),
+        ("Color2", palette["green"], palette.get("bright_green", palette["green"])),
+        ("Color3", palette["yellow"], palette.get("bright_yellow", palette["yellow"])),
+        ("Color4", palette["blue"], palette.get("bright_blue", palette["blue"])),
+        ("Color5", palette["magenta"], palette.get("bright_magenta", palette["magenta"])),
+        ("Color6", palette["cyan"], palette.get("bright_cyan", palette["cyan"])),
+        ("Color7", palette["foreground"], palette.get("bright_foreground", palette["foreground"])),
+    ]
+
+    lines = [
+        "[Background]",
+        f"Color={bg}",
+        "",
+        "[BackgroundIntense]",
+        f"Color={bg_int}",
+        "",
+        "[BackgroundFaint]",
+        f"Color={bg}",
+        "",
+        "[Foreground]",
+        f"Color={fg}",
+        "",
+        "[ForegroundIntense]",
+        f"Color={fg_int}",
+        "",
+        "[ForegroundFaint]",
+        f"Color={muted}",
+        "",
+    ]
+    for name, normal_hex, intense_hex in ansi:
+        lines.extend(
+            [
+                f"[{name}]",
+                f"Color={hex_to_rgb_csv(normal_hex)}",
+                "",
+                f"[{name}Intense]",
+                f"Color={hex_to_rgb_csv(intense_hex)}",
+                "",
+                f"[{name}Faint]",
+                f"Color={hex_to_rgb_csv(normal_hex)}",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "[General]",
+            f"Description={display_name}",
+            "Opacity=1",
+            "Wallpaper=",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def find_theme_dirs() -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    search_roots = [SYSTEM_THEMES_DIR, xdg_config_home() / BRAND_ID / "themes"]
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and (child / "colors.toml").is_file():
+                found[child.name] = child
+    return found
+
+
+def compile_theme(toml_path: Path, slug: str, kde_out_dir: Path, konsole_out_dir: Path) -> tuple[Path, Path, str]:
+    palette = load_palette(toml_path)
+    scheme_id = theme_scheme_id(slug)
+    kde_out_dir.mkdir(parents=True, exist_ok=True)
+    konsole_out_dir.mkdir(parents=True, exist_ok=True)
+
+    kde_file = kde_out_dir / f"{scheme_id}.colors"
+    konsole_file = konsole_out_dir / f"{scheme_id}.colorscheme"
+    kde_file.write_text(render_kde_colors(slug, palette), encoding="utf-8")
+    konsole_file.write_text(render_konsole_colorscheme(slug, palette), encoding="utf-8")
+    return kde_file, konsole_file, scheme_id
+
+
+def run_cmd(cmd: list[str], *, check: bool = False, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, check=check)
+
+
+def ensure_config_git_repo() -> Path:
+    repo = config_history_dir()
+    repo.mkdir(parents=True, exist_ok=True)
+    if not (repo / ".git").exists():
+        run_cmd(["git", "init", "-b", "main"], cwd=repo, check=True)
+        run_cmd(["git", "config", "user.name", f"{BRAND_NAME} Local Tracker"], cwd=repo, check=True)
+        run_cmd(["git", "config", "user.email", f"{BRAND_ID}@localhost"], cwd=repo, check=True)
+    return repo
+
+
+def sync_tracked_configs_to_repo(repo: Path) -> list[str]:
+    cfg_home = xdg_config_home()
+    copied: list[str] = []
+    # Copy tracked KDE files from ~/.config into mirror repo
+    existing_mirror_files = {p.name for p in repo.iterdir() if p.is_file() and p.name != ".gitignore"}
+    seen: set[str] = set()
+    for name in TRACKED_CONFIG_PATTERNS:
+        src = cfg_home / name
+        dst = repo / name
+        if src.is_file():
+            shutil.copy2(src, dst)
+            copied.append(name)
+            seen.add(name)
+    for stale in existing_mirror_files - seen:
+        (repo / stale).unlink(missing_ok=True)
+    return copied
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    repo = ensure_config_git_repo()
+    sync_tracked_configs_to_repo(repo)
+    run_cmd(["git", "add", "-A"], cwd=repo, check=True)
+    status = run_cmd(["git", "status", "--porcelain"], cwd=repo, check=True)
+    if not status.stdout.strip():
+        if not args.auto:
+            print("No tracked KDE config changes to snapshot.")
+        return 0
+    msg = args.message or f"snapshot {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
+    run_cmd(["git", "commit", "-m", msg], cwd=repo, check=True)
+    if not args.auto:
+        print(f"Saved KDE config snapshot in {repo}: {msg}")
+    return 0
+
+
+def cmd_undo(args: argparse.Namespace) -> int:
+    repo = config_history_dir()
+    if not (repo / ".git").exists():
+        print("No config history exists yet. Run 'plasmis snapshot' first.", file=sys.stderr)
+        return 1
+    log = run_cmd(["git", "rev-list", "--count", "HEAD"], cwd=repo)
+    if log.returncode != 0 or int(log.stdout.strip() or "0") < 2:
+        print("Need at least two snapshots to undo.", file=sys.stderr)
+        return 1
+
+    target = args.ref or "HEAD~1"
+    cfg_home = xdg_config_home()
+    cfg_home.mkdir(parents=True, exist_ok=True)
+    ls = run_cmd(["git", "ls-tree", "-r", "--name-only", target], cwd=repo, check=True)
+    restored: list[str] = []
+    for filename in ls.stdout.splitlines():
+        if filename in TRACKED_CONFIG_PATTERNS:
+            blob = run_cmd(["git", "show", f"{target}:{filename}"], cwd=repo, check=True)
+            (cfg_home / filename).write_text(blob.stdout, encoding="utf-8")
+            restored.append(filename)
+
+    # Record restore commit
+    sync_tracked_configs_to_repo(repo)
+    run_cmd(["git", "add", "-A"], cwd=repo, check=True)
+    st = run_cmd(["git", "status", "--porcelain"], cwd=repo, check=True)
+    if st.stdout.strip():
+        run_cmd(["git", "commit", "-m", f"undo: restore {target}"], cwd=repo, check=True)
+
+    print(f"Restored {len(restored)} KDE config file(s) from {target}: {', '.join(restored)}")
+    print("Tip: Log out and back in (or run 'qdbus6 org.kde.KWin /KWin reconfigure') to fully apply.")
+    return 0
+
+
+def cmd_theme(args: argparse.Namespace) -> int:
+    if args.theme_action == "list":
+        themes = find_theme_dirs()
+        if not themes:
+            print("No themes found.")
+            return 0
+        for slug, path in themes.items():
+            pal = load_palette(path / "colors.toml")
+            mode = pal.get("mode", "dark")
+            print(f"  {slug:20s} ({mode:5s}) — {pal.get('name', theme_scheme_id(slug))}")
+        return 0
+
+    if args.theme_action == "compile":
+        toml_path = Path(args.toml_path)
+        slug = args.slug or toml_path.parent.name
+        kde_file, konsole_file, scheme_id = compile_theme(
+            toml_path, slug, Path(args.kde_out), Path(args.konsole_out)
+        )
+        print(f"Compiled {scheme_id}:")
+        print(f"  KDE:     {kde_file}")
+        print(f"  Konsole: {konsole_file}")
+        return 0
+
+    if args.theme_action == "set":
+        themes = find_theme_dirs()
+        if args.name not in themes:
+            print(f"Unknown theme '{args.name}'. Available: {', '.join(themes) or 'none'}", file=sys.stderr)
+            return 1
+        cmd_snapshot(argparse.Namespace(message=f"pre-theme:{args.name}", auto=True))
+        kde_dir = xdg_data_home() / "color-schemes"
+        konsole_dir = xdg_data_home() / "konsole"
+        kde_file, konsole_file, scheme_id = compile_theme(
+            themes[args.name] / "colors.toml", args.name, kde_dir, konsole_dir
+        )
+        if shutil.which("plasma-apply-colorscheme"):
+            res = run_cmd(["plasma-apply-colorscheme", scheme_id])
+            if res.returncode != 0:
+                print(res.stderr.strip() or f"plasma-apply-colorscheme failed for {scheme_id}", file=sys.stderr)
+                return res.returncode
+        else:
+            print(f"[dry-run] plasma-apply-colorscheme not installed; generated {kde_file} and {konsole_file}")
+        print(f"Applied theme '{args.name}' ({scheme_id}).")
+        return 0
+
+    return 1
+
+
+def cmd_mode(args: argparse.Namespace) -> int:
+    target = args.target
+    lnf_id = f"{LOOK_AND_FEEL_PREFIX}.{target}"
+    if not args.yes:
+        print(
+            f"WARNING: Switching to '{target}' mode runs 'plasma-apply-lookandfeel --apply {lnf_id} --resetLayout'."
+        )
+        print("This resets your current KDE panels and widgets (your previous config is snapshotted first).")
+        reply = input("Proceed? [y/N]: ").strip().lower()
+        if reply not in ("y", "yes"):
+            print("Cancelled.")
+            return 0
+
+    cmd_snapshot(argparse.Namespace(message=f"pre-mode:{target}", auto=True))
+    if not shutil.which("plasma-apply-lookandfeel"):
+        print(f"[dry-run] plasma-apply-lookandfeel not installed; would run: plasma-apply-lookandfeel --apply {lnf_id} --resetLayout")
+        return 0
+
+    res = run_cmd(["plasma-apply-lookandfeel", "--apply", lnf_id, "--resetLayout"])
+    if res.returncode != 0:
+        print(res.stderr.strip() or "Mode switch failed.", file=sys.stderr)
+        return res.returncode
+
+    cmd_snapshot(argparse.Namespace(message=f"post-mode:{target}", auto=True))
+    print(f"Switched to {BRAND_NAME} '{target}' mode ({lnf_id}). Run 'plasmis undo' to restore previous configs.")
+    return 0
+
+
+def query_live_shortcuts() -> list[str] | None:
+    if not shutil.which("qdbus6"):
+        return None
+    res = run_cmd(["qdbus6", "org.kde.kglobalaccel", "/kglobalaccel", "org.kde.KGlobalAccel.allComponents"])
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    components = [line.strip().split("/")[-1] for line in res.stdout.splitlines() if line.strip()]
+    output: list[str] = []
+    for comp in components[:12]:
+        act = run_cmd(
+            ["qdbus6", "org.kde.kglobalaccel", "/kglobalaccel", "org.kde.KGlobalAccel.allActionsForComponent", comp]
+        )
+        if act.returncode == 0 and act.stdout.strip():
+            output.append(f"[{comp}]")
+            for line in act.stdout.splitlines()[:25]:
+                if line.strip():
+                    output.append(f"  {line.strip()}")
+    return output or None
+
+
+def cmd_cheatsheet(args: argparse.Namespace) -> int:
+    if args.live:
+        live = query_live_shortcuts()
+        if live:
+            print(f"=== {BRAND_NAME} Live Shortcuts (org.kde.kglobalaccel) ===")
+            print("\n".join(live))
+            return 0
+        print("Live kglobalaccel D-Bus query unavailable; showing curated reference.\n")
+
+    print(f"=== {BRAND_NAME} Keyboard Cheat Sheet ===")
+    for section, items in STATIC_CHEATSHEET:
+        print(f"\n{section}:")
+        for keys, desc in items:
+            print(f"  {keys:34s} {desc}")
+    return 0
+
+
+def redact_text(text: str) -> str:
+    redacted = text
+    for pattern, replacement in REDACT_PATTERNS:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
+
+
+def safe_cmd_output(cmd: list[str], max_lines: int = 30) -> str:
+    if not shutil.which(cmd[0]):
+        return f"unavailable ({cmd[0]} not installed)"
+    res = run_cmd(cmd)
+    raw = (res.stdout or res.stderr or "").strip()
+    lines = raw.splitlines()[:max_lines]
+    return redact_text("\n".join(lines))
+
+
+def collect_config_delta() -> dict[str, Any]:
+    cfg_home = xdg_config_home()
+    present = [f for f in TRACKED_CONFIG_PATTERNS if (cfg_home / f).is_file()]
+    defaults = sorted(p.name for p in SYSTEM_XDG_DIR.glob("*")) if SYSTEM_XDG_DIR.is_dir() else []
+    repo = config_history_dir()
+    recent_commits = ""
+    if (repo / ".git").exists():
+        recent_commits = safe_cmd_output(["git", "-C", str(repo), "log", "-n", "5", "--oneline"], max_lines=5)
+    return {
+        "xdg_config_dirs": os.environ.get("XDG_CONFIG_DIRS", ""),
+        "system_defaults_present": defaults,
+        "user_override_files": present,
+        "recent_config_snapshots": recent_commits,
+    }
+
+
+def build_doctor_report() -> dict[str, Any]:
+    return {
+        "schema": DOCTOR_SCHEMA_VERSION,
+        "brand": BRAND_NAME,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "kernel": safe_cmd_output(["uname", "-r"], max_lines=1),
+        "plasma_version": safe_cmd_output(["plasmashell", "--version"], max_lines=2),
+        "bootc_status": safe_cmd_output(["bootc", "status"], max_lines=25),
+        "uupd_timer": safe_cmd_output(["systemctl", "is-active", "uupd.timer"], max_lines=2),
+        "failed_units": safe_cmd_output(["systemctl", "--failed", "--no-legend"], max_lines=15),
+        "tailscale": safe_cmd_output(["tailscale", "status", "--self"], max_lines=10),
+        "recent_errors": safe_cmd_output(["journalctl", "-p", "err", "-n", "15", "--no-pager"], max_lines=15),
+        "config_state": collect_config_delta(),
+    }
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    report = build_doctor_report()
+    rendered = json.dumps(report, indent=2) if args.json else "\n".join(
+        [
+            f"=== {BRAND_NAME} Doctor ({report['schema']}) ===",
+            f"Timestamp:    {report['timestamp_utc']}",
+            f"Kernel:       {report['kernel']}",
+            f"Plasma:       {report['plasma_version']}",
+            f"uupd timer:   {report['uupd_timer']}",
+            f"XDG cascade:  {report['config_state']['xdg_config_dirs'] or '(unset)'}",
+            f"User deltas:  {', '.join(report['config_state']['user_override_files']) or 'none'}",
+            f"Failed units: {report['failed_units'] or 'none'}",
+            f"Snapshots:\n{report['config_state']['recent_config_snapshots'] or '  (none)'}",
+        ]
+    )
+
+    print(rendered)
+    if args.copy:
+        if not args.yes:
+            print("\n--- Redaction Preview Check ---")
+            print("Review the output above before copying to clipboard to ensure no private data remains.")
+            confirm = input("Copy to clipboard? [y/N]: ").strip().lower()
+            if confirm not in ("y", "yes"):
+                print("Skipped clipboard copy.")
+                return 0
+        clip_cmd = ["wl-copy"] if shutil.which("wl-copy") else (["xclip", "-selection", "clipboard"] if shutil.which("xclip") else None)
+        if not clip_cmd:
+            print("No clipboard tool (wl-copy/xclip) found.", file=sys.stderr)
+            return 1
+        subprocess.run(clip_cmd, input=rendered, text=True, check=True)
+        print("Copied diagnostic report to clipboard.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog=BRAND_ID, description=f"{BRAND_NAME} OS operator CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_theme = sub.add_parser("theme", help="List, compile, or apply colors.toml themes")
+    t_sub = p_theme.add_subparsers(dest="theme_action", required=True)
+    t_sub.add_parser("list", help="List available themes")
+    p_tset = t_sub.add_parser("set", help="Compile and apply a named theme")
+    p_tset.add_argument("name", help="Theme slug (e.g. tokyo-night)")
+    p_tcomp = t_sub.add_parser("compile", help="Compile a colors.toml file to KDE & Konsole formats")
+    p_tcomp.add_argument("toml_path", help="Path to colors.toml")
+    p_tcomp.add_argument("--slug", help="Theme slug override")
+    p_tcomp.add_argument("--kde-out", required=True, help="Output directory for .colors")
+    p_tcomp.add_argument("--konsole-out", required=True, help="Output directory for .colorscheme")
+
+    p_mode = sub.add_parser("mode", help="Switch desktop layout mode (guarded)")
+    p_mode.add_argument("target", choices=["everyday", "power"])
+    p_mode.add_argument("--yes", action="store_true", help="Skip interactive confirmation")
+
+    p_cs = sub.add_parser("cheatsheet", help="Display keyboard shortcut cheat sheet")
+    p_cs.add_argument("--live", action="store_true", help="Query live org.kde.kglobalaccel D-Bus bindings")
+
+    p_doc = sub.add_parser("doctor", help="Generate AI-ready diagnostic report")
+    p_doc.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_doc.add_argument("--copy", action="store_true", help="Copy output to clipboard after preview")
+    p_doc.add_argument("--yes", action="store_true", help="Skip clipboard preview confirmation")
+
+    p_snap = sub.add_parser("snapshot", help="Snapshot tracked KDE config files to Git")
+    p_snap.add_argument("message", nargs="?", default="", help="Optional commit message")
+    p_snap.add_argument("--auto", action="store_true", help="Quiet mode for systemd timer")
+
+    p_undo = sub.add_parser("undo", help="Restore tracked KDE configs from a prior snapshot")
+    p_undo.add_argument("ref", nargs="?", default="HEAD~1", help="Git ref to restore (default: HEAD~1)")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    dispatch = {
+        "theme": cmd_theme,
+        "mode": cmd_mode,
+        "cheatsheet": cmd_cheatsheet,
+        "doctor": cmd_doctor,
+        "snapshot": cmd_snapshot,
+        "undo": cmd_undo,
+    }
+    return dispatch[args.command](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

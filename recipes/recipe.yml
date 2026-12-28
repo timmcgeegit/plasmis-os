@@ -1,0 +1,32 @@
+---
+# yaml-language-server: $schema=https://schema.blue-build.org/recipe-v1.json
+
+name: plasmis
+description: Opinionated, AI-friendly KDE Plasma 6.8 image on Universal Blue Aurora (Intel/AMD)
+base-image: ghcr.io/ublue-os/aurora
+image-version: stable
+
+# Canary tag by default; promote verified digests to :stable via promote-stable.yml
+alt-tags:
+  - testing
+
+modules:
+  - type: files
+    files:
+      - source: system
+        destination: /
+
+  - type: default-flatpaks
+    configurations:
+      - scope: system
+        install:
+          - org.mozilla.firefox
+          - com.rustdesk.RustDesk
+          - com.github.tchx84.Flatseal
+
+  - type: systemd
+    user:
+      enabled:
+        - plasmis-config-git.timer
+
+  - type: signing

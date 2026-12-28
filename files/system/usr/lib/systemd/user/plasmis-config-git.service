@@ -1,0 +1,7 @@
+[Unit]
+Description=Plasmis per-user KDE config Git snapshot
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/plasmis snapshot --auto

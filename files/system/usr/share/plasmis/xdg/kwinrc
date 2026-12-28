@@ -1,0 +1,16 @@
+[Desktops]
+Number=4
+Rows=1
+
+[Windows]
+BorderSnapZone=10
+ElectricBorderMaximize=true
+ElectricBorderTiling=true
+Placement=Smart
+WindowSnapZone=10
+
+[org.kde.kdecoration2]
+BorderSize=Tiny
+BorderSizeAuto=false
+library=org.kde.breeze
+theme=Breeze
