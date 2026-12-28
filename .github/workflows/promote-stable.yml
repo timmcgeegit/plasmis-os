@@ -53,13 +53,16 @@ jobs:
           skopeo copy --all "${SRC}" "${DST}"
 
       - name: Sign promoted stable tag
-        if: ${{ secrets.SIGNING_SECRET != '' }}
         env:
           OWNER: ${{ github.repository_owner }}
           IMAGE: ${{ matrix.image }}
           COSIGN_PRIVATE_KEY: ${{ secrets.SIGNING_SECRET }}
           COSIGN_PASSWORD: ""
         run: |
+          if [ -z "${COSIGN_PRIVATE_KEY}" ]; then
+            echo "SIGNING_SECRET not set; skipping cosign sign."
+            exit 0
+          fi
           OWNER_LOWER="$(echo "${OWNER}" | tr '[:upper:]' '[:lower:]')"
           DIGEST="$(skopeo inspect --format '{{.Digest}}' "docker://ghcr.io/${OWNER_LOWER}/${IMAGE}:stable")"
           cosign sign --yes --key env://COSIGN_PRIVATE_KEY "ghcr.io/${OWNER_LOWER}/${IMAGE}@${DIGEST}"
